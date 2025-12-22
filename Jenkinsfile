@@ -91,8 +91,8 @@ pipeline {
                 mvn -s "\${MAVEN_SETTINGS}" -U clean package
               """
 
-              // FIX 2: run integration tests from the produced product zip (fails if can't find a runnable entrypoint)
-              runProductIntegrationTestsFromZip(fullVersion)
+              // FIX 2: run integration tests from the produced product zip
+              runProductIntegrationTestsFromZip(fullVersion, env.MAVEN_SETTINGS)
 
               sh """
                 set -euo pipefail
@@ -227,11 +227,35 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
 }
 
 // Run integration tests from the produced product zip:
-// - We look for the built zip in target/
-// - We unzip to a temp dir
-// - We search for a runnable IT entrypoint script inside the zip
-def runProductIntegrationTestsFromZip(String fullVersion) {
-  withEnv(["RELEASE_VER=${fullVersion}"]) {
+// - Extract JARs from zip (telemetry and analytics)
+// - Download simulator from Artifactory
+// - Download tests-full.txt from testing repo
+// - Run simulator with all JARs
+def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPath) {
+  // Checkout tests-full.txt from testing repo
+  dir('testing-suite') {
+    deleteDir()
+
+    checkout([
+      $class: 'GitSCM',
+      branches: [[name: '*/master']],
+      userRemoteConfigs: [[
+        url: 'https://gitlab.com/tziyon31/testing.git',
+        credentialsId: 'gitlab-https'
+      ]],
+      extensions: [
+        [$class: 'SparseCheckoutPaths', sparseCheckoutPaths: [[path: 'tests-full.txt']]],
+        [$class: 'CloneOption', shallow: true, noTags: true, depth: 1, timeout: 10]
+      ]
+    ])
+
+    sh """
+      set -euo pipefail
+      cp -f tests-full.txt ${WORKSPACE}/tests.txt
+    """
+  }
+
+  withEnv(["RELEASE_VER=${fullVersion}", "MVN_SETTINGS=${mavenSettingsPath}"]) {
     sh '''
       set -euo pipefail
 
@@ -249,40 +273,45 @@ def runProductIntegrationTestsFromZip(String fullVersion) {
 
       echo "Using product zip: $ZIP_CANDIDATE"
 
+      # Extract JARs from zip
       rm -rf it_tmp
       mkdir -p it_tmp
       unzip -q "$ZIP_CANDIDATE" -d it_tmp
 
-      # Candidates (adjust to your real layout if needed)
-      CANDIDATES="
-        it_tmp/run_integration_tests.sh
-        it_tmp/integration/run_integration_tests.sh
-        it_tmp/tests/run_integration_tests.sh
-        it_tmp/integration_tests.sh
-        it_tmp/tests/integration_tests.sh
-      "
+      # Find JARs in the extracted zip
+      TELEMETRY_JAR="$(ls -1 it_tmp/telemetry-*.jar | head -n 1)"
+      ANALYTICS_JAR="$(ls -1 it_tmp/analytics-*.jar | head -n 1)"
 
-      RUNNER=""
-      for f in $CANDIDATES; do
-        if [ -f "$f" ]; then
-          RUNNER="$f"
-          break
-        fi
-      done
-
-      if [ -z "$RUNNER" ]; then
-        echo "ERROR: No integration test entrypoint found inside zip."
-        echo "Searched for:"
-        echo "$CANDIDATES" | tr ' ' '\\n'
-        echo ""
-        echo "Zip top-level contents:"
-        (cd it_tmp && find . -maxdepth 2 -type f | sed 's#^\\./##' | sort | head -200) || true
+      if [ -z "$TELEMETRY_JAR" ] || [ -z "$ANALYTICS_JAR" ]; then
+        echo "ERROR: Could not find telemetry or analytics JARs in zip"
+        echo "Zip contents:"
+        ls -la it_tmp || true
         exit 1
       fi
 
-      echo "Running IT entrypoint: $RUNNER"
-      chmod +x "$RUNNER"
-      "$RUNNER"
+      echo "Found JARs: $TELEMETRY_JAR, $ANALYTICS_JAR"
+
+      # Download simulator from Artifactory
+      echo "=== Downloading simulator from Artifactory ==="
+      mvn -s "${MVN_SETTINGS}" -U dependency:copy -Dtransitive=false \\
+        -Dartifact=com.lidar:simulator:99-SNAPSHOT:jar \\
+        -DoutputDirectory=it_tmp
+
+      SIMULATOR_JAR="$(ls -1 it_tmp/simulator-*.jar | head -n 1)"
+      if [ -z "$SIMULATOR_JAR" ]; then
+        echo "ERROR: Could not find simulator JAR"
+        ls -la it_tmp || true
+        exit 1
+      fi
+
+      echo "Found simulator: $SIMULATOR_JAR"
+
+      echo "=== Verifying tests.txt exists (simulator requirement) ==="
+      test -f "${WORKSPACE}/tests.txt"
+
+      echo "=== Running simulator with product JARs ==="
+      java -cp "${SIMULATOR_JAR}:${TELEMETRY_JAR}:${ANALYTICS_JAR}" com.lidar.simulation.Simulator
+
       echo "Integration tests PASSED."
     '''
   }

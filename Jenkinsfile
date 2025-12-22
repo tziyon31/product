@@ -14,9 +14,11 @@ pipeline {
   environment {
     MAVEN_SETTINGS_FILE_ID = 'artifactory-maven-settings'
 
+    // Artifactory base (internal docker network name in your setup)
     ARTIFACTORY_BASE_URL = 'http://artifactory:8081/artifactory'
     RELEASE_REPO_URL     = "${ARTIFACTORY_BASE_URL}/libs-release-local"
 
+    // The serverId that exists in settings.xml AND matches distributionManagement id in pom.xml
     RELEASE_SERVER_ID    = 'central'
   }
 
@@ -28,6 +30,7 @@ pipeline {
       }
     }
 
+    // Product rule: Only release/* goes through CI. Others are ignored.
     stage('Guard: product only release/*') {
       when {
         not { branch 'release/*' }
@@ -70,6 +73,7 @@ pipeline {
 
               sh """
                 set -euo pipefail
+                echo "Setting Maven version to ${fullVersion}"
                 mvn -s "\${MAVEN_SETTINGS}" -U versions:set -DnewVersion=${fullVersion}
                 mvn -s "\${MAVEN_SETTINGS}" -U versions:commit
               """
@@ -78,6 +82,7 @@ pipeline {
 
               sh """
                 set -euo pipefail
+                echo "Building (unit tests included)"
                 mvn -s "\${MAVEN_SETTINGS}" -U clean package
               """
 
@@ -85,6 +90,7 @@ pipeline {
 
               sh """
                 set -euo pipefail
+                echo "Deploying to release repo (skip tests)"
                 mvn -s "\${MAVEN_SETTINGS}" -U deploy -DskipTests \\
                   -DaltDeploymentRepository=${RELEASE_SERVER_ID}::default::${RELEASE_REPO_URL}
               """
@@ -94,8 +100,10 @@ pipeline {
                 git config user.name "jenkins"
                 git config user.email "jenkins@local"
 
+                # Create annotated tag (idempotency: fail if exists)
                 git tag -a "'"${fullVersion}"'" -m "Release '"${fullVersion}"'"
 
+                # Push tag with HTTPS credentials (PAT)
                 origin_url="$(git config --get remote.origin.url | sed 's#^https://##')"
                 git remote set-url origin "https://${GIT_USERNAME}:${GIT_PASSWORD}@${origin_url}"
                 git push origin "'"${fullVersion}"'"
@@ -108,8 +116,8 @@ pipeline {
   }
 }
 
-/* ===================== FUNCTIONS ===================== */
 
+// Extract base version x.y from release/x.y
 def getReleaseBaseVersion() {
   def branchName = env.BRANCH_NAME ?: ""
   if (!branchName.startsWith("release/")) {
@@ -117,12 +125,16 @@ def getReleaseBaseVersion() {
   }
 
   def baseVersion = branchName.replaceFirst(/^release\//, '')
-  if (!(baseVersion ==~ /^[0-9]+\\.[0-9]+$/)) {
+
+  // FIX: in /.../ regex literal, use \. (not \\.)
+  if (!(baseVersion ==~ /^[0-9]+\.[0-9]+$/)) {
     error "Invalid release branch format. Expected release/x.y but got: ${branchName}"
   }
+
   return baseVersion
 }
 
+// Your version function (tag-based patch bump)
 def determineNextVersion() {
   def branchName = env.BRANCH_NAME ?: ""
   if (!branchName.startsWith("release/")) {
@@ -139,8 +151,12 @@ def determineNextVersion() {
 
   int patchVersion = 0
   if (latestTag) {
+    echo "Latest tag found: ${latestTag}"
     def parts = latestTag.split('\\.')
-    patchVersion = (parts.length >= 3) ? parts[2].toInteger() + 1 : 1
+    patchVersion = (parts.length >= 3) ? (parts[2].toInteger() + 1) : 1
+  } else {
+    echo "No existing tags found, starting with patch 0"
+    patchVersion = 0
   }
 
   def fullVersion = "${baseVersion}.${patchVersion}"
@@ -148,7 +164,9 @@ def determineNextVersion() {
   return fullVersion
 }
 
-/* ===== FIXED FUNCTION ===== */
+// Validates that ALL com.lidar dependencies are:
+// - NOT SNAPSHOT
+// - same major.minor as the release branch baseVersion (x.y.*)
 def validateComLidarDependencies(String baseVersion, String mavenSettingsPath) {
   withEnv([
     "BASE_VERSION=${baseVersion}",
@@ -178,36 +196,45 @@ def validateComLidarDependencies(String baseVersion, String mavenSettingsPath) {
         exit 0
       fi
 
+      echo "Found com.lidar dependencies:"
       cat lidar_deps.txt
 
       while read -r artifact ver; do
-        if echo "$ver" | grep -q SNAPSHOT; then
-          echo "ERROR: SNAPSHOT dependency: $artifact:$ver"
+        if echo "$ver" | grep -q "SNAPSHOT"; then
+          echo "ERROR: com.lidar dependency is SNAPSHOT: $artifact:$ver"
           exit 1
         fi
 
         if ! echo "$ver" | grep -Eq "^${BASE_VERSION}\\.[0-9]+$"; then
-          echo "ERROR: incompatible version: $artifact:$ver"
+          echo "ERROR: com.lidar dependency not compatible with ${BASE_VERSION}.x: $artifact:$ver"
           exit 1
         fi
       done < lidar_deps.txt
 
-      echo "Dependency validation PASSED"
+      echo "Dependency validation PASSED."
     '''
   }
 }
 
+// Product integration tests runner
 def runProductIntegrationTests() {
   sh '''
     set -euo pipefail
 
     if [ -f ./run_integration_tests.sh ]; then
+      echo "Running ./run_integration_tests.sh"
       chmod +x ./run_integration_tests.sh
       ./run_integration_tests.sh
       exit 0
     fi
 
-    echo "ERROR: No integration test entrypoint found"
+    if [ -f ./product.zip ]; then
+      echo "product.zip found but no run_integration_tests.sh"
+      echo "ERROR: Please provide run_integration_tests.sh to run IT using analytics+telemetry in the zip."
+      exit 1
+    fi
+
+    echo "ERROR: No integration test entrypoint found."
     exit 1
   '''
 }

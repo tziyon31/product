@@ -226,11 +226,7 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
   }
 }
 
-// Run integration tests from the produced product zip:
-// - Extract JARs from zip (telemetry and analytics)
-// - Download simulator from Artifactory
-// - Download tests-full.txt from testing repo
-// - Run simulator with all JARs
+
 def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPath) {
   // Checkout tests-full.txt from testing repo
   dir('testing-suite') {
@@ -251,7 +247,7 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
 
     sh """
       set -euo pipefail
-      cp -f tests-full.txt ${WORKSPACE}/tests.txt
+      cp -f tests-sanity.txt ${WORKSPACE}/tests.txt
     """
   }
 

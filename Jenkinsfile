@@ -178,9 +178,10 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
       echo "=== Validating com.lidar versions for product release BASE_VERSION=${BASE_VERSION} ==="
 
       # 1) Hard fail if repo files explicitly reference SNAPSHOT for com.lidar (pom/assembly are the common places)
-      if grep -RIn --exclude-dir=target --exclude-dir=.git "com\\.lidar" . | grep -E "SNAPSHOT" >/dev/null 2>&1; then
+      # Only check XML and properties files, exclude Jenkinsfile and other non-dependency files
+      if grep -RIn --exclude-dir=target --exclude-dir=.git --include="*.xml" --include="*.properties" "com\\.lidar" . | grep -E "SNAPSHOT" >/dev/null 2>&1; then
         echo "ERROR: Found SNAPSHOT reference for com.lidar in repository files:"
-        grep -RIn --exclude-dir=target --exclude-dir=.git "com\\.lidar" . | grep -E "SNAPSHOT" || true
+        grep -RIn --exclude-dir=target --exclude-dir=.git --include="*.xml" --include="*.properties" "com\\.lidar" . | grep -E "SNAPSHOT" || true
         exit 1
       fi
 

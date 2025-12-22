@@ -37,7 +37,7 @@ pipeline {
       }
       steps {
         script {
-          echo "Product CI rule: ignoring branch '${env.BRANCH_NAME}'. Only 'release/*' branches run CI."
+          echo " Product CI rule: ignoring branch '${env.BRANCH_NAME}'. Only 'release/*' branches run CI."
           currentBuild.result = 'NOT_BUILT'
         }
       }

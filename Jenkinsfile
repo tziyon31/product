@@ -75,6 +75,11 @@ pipeline {
                 echo "Setting Maven version to ${fullVersion}"
                 mvn -s "\${MAVEN_SETTINGS}" -U versions:set -DnewVersion=${fullVersion}
                 mvn -s "\${MAVEN_SETTINGS}" -U versions:commit
+                
+                echo "Updating com.lidar dependency properties to ${fullVersion}"
+                mvn -s "\${MAVEN_SETTINGS}" -U versions:set-property -Dproperty=lidar.telemetry.version -DnewVersion=${fullVersion}
+                mvn -s "\${MAVEN_SETTINGS}" -U versions:set-property -Dproperty=lidar.analytics.version -DnewVersion=${fullVersion}
+                mvn -s "\${MAVEN_SETTINGS}" -U versions:commit
               """
 
               // FIX 1: validation that actually catches product pulling 99-SNAPSHOT via assembly/properties
@@ -192,8 +197,8 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
         mvn -s "$MVN_SETTINGS" -q -DforceStdout -Dexpression="$expr" help:evaluate 2>/dev/null || true
       }
 
-      TELEMETRY_VER="$(eval_prop telemetry.version | tr -d '\\r' | tail -1 | xargs || true)"
-      ANALYTICS_VER="$(eval_prop analytics.version | tr -d '\\r' | tail -1 | xargs || true)"
+      TELEMETRY_VER="$(eval_prop lidar.telemetry.version | tr -d '\\r' | tail -1 | xargs || true)"
+      ANALYTICS_VER="$(eval_prop lidar.analytics.version | tr -d '\\r' | tail -1 | xargs || true)"
 
       check_ver () {
         local name="$1"
@@ -213,8 +218,8 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
         echo "OK: $name=$ver"
       }
 
-      check_ver "telemetry.version" "$TELEMETRY_VER"
-      check_ver "analytics.version" "$ANALYTICS_VER"
+      check_ver "lidar.telemetry.version" "$TELEMETRY_VER"
+      check_ver "lidar.analytics.version" "$ANALYTICS_VER"
 
       echo "Dependency/version validation PASSED."
     '''

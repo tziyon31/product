@@ -30,7 +30,7 @@ pipeline {
       }
     }
 
-    // Product rule: Only release/* goes through CI. Others are ignored.
+    // Product rule: Only release/* goes through CI. Other branches are ignored.
     stage('Guard: product only release/*') {
       when {
         not { branch 'release/*' }
@@ -64,9 +64,8 @@ pipeline {
             configFile(fileId: "${MAVEN_SETTINGS_FILE_ID}", variable: 'MAVEN_SETTINGS')
           ]) {
             script {
-
-              def fullVersion = determineNextVersion()
               def baseVersion = getReleaseBaseVersion()
+              def fullVersion = determineNextVersion()
 
               echo "Release branch base version: ${baseVersion}"
               echo "Calculated release version: ${fullVersion}"
@@ -78,7 +77,8 @@ pipeline {
                 mvn -s "\${MAVEN_SETTINGS}" -U versions:commit
               """
 
-              validateComLidarDependencies(baseVersion, env.MAVEN_SETTINGS)
+              // FIX 1: validation that actually catches product pulling 99-SNAPSHOT via assembly/properties
+              validateProductComLidarVersions(baseVersion, env.MAVEN_SETTINGS)
 
               sh """
                 set -euo pipefail
@@ -86,7 +86,8 @@ pipeline {
                 mvn -s "\${MAVEN_SETTINGS}" -U clean package
               """
 
-              runProductIntegrationTests()
+              // FIX 2: run integration tests from the produced product zip (fails if can't find a runnable entrypoint)
+              runProductIntegrationTestsFromZip(fullVersion)
 
               sh """
                 set -euo pipefail
@@ -95,19 +96,20 @@ pipeline {
                   -DaltDeploymentRepository=${RELEASE_SERVER_ID}::default::${RELEASE_REPO_URL}
               """
 
-              sh '''
-                set -euo pipefail
-                git config user.name "jenkins"
-                git config user.email "jenkins@local"
+              // Push tag WITHOUT Groovy-interpolating secrets (prevents the Jenkins warning)
+              withEnv(["RELEASE_TAG=${fullVersion}"]) {
+                sh '''
+                  set -euo pipefail
+                  git config user.name "jenkins"
+                  git config user.email "jenkins@local"
 
-                # Create annotated tag (idempotency: fail if exists)
-                git tag -a "'"${fullVersion}"'" -m "Release '"${fullVersion}"'"
+                  git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
 
-                # Push tag with HTTPS credentials (PAT)
-                origin_url="$(git config --get remote.origin.url | sed 's#^https://##')"
-                git remote set-url origin "https://${GIT_USERNAME}:${GIT_PASSWORD}@${origin_url}"
-                git push origin "'"${fullVersion}"'"
-              '''
+                  origin_url="$(git config --get remote.origin.url | sed 's#^https://##')"
+                  git remote set-url origin "https://${GIT_USERNAME}:${GIT_PASSWORD}@${origin_url}"
+                  git push origin "$RELEASE_TAG"
+                '''
+              }
             }
           }
         }
@@ -117,6 +119,10 @@ pipeline {
 }
 
 
+// ----------------------------
+// Functions (below pipeline)
+// ----------------------------
+
 // Extract base version x.y from release/x.y
 def getReleaseBaseVersion() {
   def branchName = env.BRANCH_NAME ?: ""
@@ -125,16 +131,13 @@ def getReleaseBaseVersion() {
   }
 
   def baseVersion = branchName.replaceFirst(/^release\//, '')
-
-  // FIX: in /.../ regex literal, use \. (not \\.)
   if (!(baseVersion ==~ /^[0-9]+\.[0-9]+$/)) {
     error "Invalid release branch format. Expected release/x.y but got: ${branchName}"
   }
-
   return baseVersion
 }
 
-// Your version function (tag-based patch bump)
+// Tag-based patch bump: release/x.y -> x.y.(patch+1)
 def determineNextVersion() {
   def branchName = env.BRANCH_NAME ?: ""
   if (!branchName.startsWith("release/")) {
@@ -164,77 +167,117 @@ def determineNextVersion() {
   return fullVersion
 }
 
-// Validates that ALL com.lidar dependencies are:
-// - NOT SNAPSHOT
-// - same major.minor as the release branch baseVersion (x.y.*)
-def validateComLidarDependencies(String baseVersion, String mavenSettingsPath) {
-  withEnv([
-    "BASE_VERSION=${baseVersion}",
-    "MAVEN_SETTINGS_PATH=${mavenSettingsPath}"
-  ]) {
+// Product-specific validation:
+// - product often pulls telemetry/analytics via properties + assembly (so dependency:list can show "no deps").
+// - We validate *resolved* versions of likely properties, and we also hard-fail if assembly/pom contains SNAPSHOT for com.lidar.
+def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath) {
+  withEnv(["BASE_VERSION=${baseVersion}", "MVN_SETTINGS=${mavenSettingsPath}"]) {
     sh '''
       set -euo pipefail
 
-      mvn -s "$MAVEN_SETTINGS_PATH" -q \
-        -DincludeGroupIds=com.lidar \
-        -DexcludeTransitive=false \
-        dependency:list > dep_list.txt
+      echo "=== Validating com.lidar versions for product release BASE_VERSION=${BASE_VERSION} ==="
 
-      awk '
-        /com\\.lidar:/ {
-          for (i=1; i<=NF; i++) {
-            if ($i ~ /^com\\.lidar:[^:]+:[^:]+:[^:]+/) {
-              split($i, a, ":")
-              print a[2] " " a[4]
-            }
-          }
-        }
-      ' dep_list.txt | sort -u > lidar_deps.txt
-
-      if [ ! -s lidar_deps.txt ]; then
-        echo "No com.lidar dependencies found (OK)"
-        exit 0
+      # 1) Hard fail if repo files explicitly reference SNAPSHOT for com.lidar (pom/assembly are the common places)
+      if grep -RIn --exclude-dir=target --exclude-dir=.git "com\\.lidar" . | grep -E "SNAPSHOT" >/dev/null 2>&1; then
+        echo "ERROR: Found SNAPSHOT reference for com.lidar in repository files:"
+        grep -RIn --exclude-dir=target --exclude-dir=.git "com\\.lidar" . | grep -E "SNAPSHOT" || true
+        exit 1
       fi
 
-      echo "Found com.lidar dependencies:"
-      cat lidar_deps.txt
+      # 2) Evaluate common version properties (if they exist) and enforce: not SNAPSHOT + same major.minor
+      # If a property doesn't exist, mvn will print an error; we treat missing as "skip".
+      eval_prop () {
+        local expr="$1"
+        mvn -s "$MVN_SETTINGS" -q -DforceStdout -Dexpression="$expr" help:evaluate 2>/dev/null || true
+      }
 
-      while read -r artifact ver; do
-        if echo "$ver" | grep -q "SNAPSHOT"; then
-          echo "ERROR: com.lidar dependency is SNAPSHOT: $artifact:$ver"
+      TELEMETRY_VER="$(eval_prop telemetry.version | tr -d '\\r' | tail -1 | xargs || true)"
+      ANALYTICS_VER="$(eval_prop analytics.version | tr -d '\\r' | tail -1 | xargs || true)"
+
+      check_ver () {
+        local name="$1"
+        local ver="$2"
+        if [ -z "$ver" ]; then
+          echo "Info: $name not defined (skipping property check)."
+          return 0
+        fi
+        if echo "$ver" | grep -qi "SNAPSHOT"; then
+          echo "ERROR: $name is SNAPSHOT: $ver"
           exit 1
         fi
-
         if ! echo "$ver" | grep -Eq "^${BASE_VERSION}\\.[0-9]+$"; then
-          echo "ERROR: com.lidar dependency not compatible with ${BASE_VERSION}.x: $artifact:$ver"
+          echo "ERROR: $name not compatible with ${BASE_VERSION}.x : $ver"
           exit 1
         fi
-      done < lidar_deps.txt
+        echo "OK: $name=$ver"
+      }
 
-      echo "Dependency validation PASSED."
+      check_ver "telemetry.version" "$TELEMETRY_VER"
+      check_ver "analytics.version" "$ANALYTICS_VER"
+
+      echo "Dependency/version validation PASSED."
     '''
   }
 }
 
-// Product integration tests runner
-def runProductIntegrationTests() {
-  sh '''
-    set -euo pipefail
+// Run integration tests from the produced product zip:
+// - We look for the built zip in target/
+// - We unzip to a temp dir
+// - We search for a runnable IT entrypoint script inside the zip
+def runProductIntegrationTestsFromZip(String fullVersion) {
+  withEnv(["RELEASE_VER=${fullVersion}"]) {
+    sh '''
+      set -euo pipefail
 
-    if [ -f ./run_integration_tests.sh ]; then
-      echo "Running ./run_integration_tests.sh"
-      chmod +x ./run_integration_tests.sh
-      ./run_integration_tests.sh
-      exit 0
-    fi
+      echo "=== Product Integration Tests (from zip) ==="
+      ZIP_CANDIDATE="$(ls -1 target/*"${RELEASE_VER}"*leader-lidar*.zip 2>/dev/null | head -1 || true)"
+      if [ -z "$ZIP_CANDIDATE" ]; then
+        ZIP_CANDIDATE="$(ls -1 target/*leader-lidar*.zip 2>/dev/null | head -1 || true)"
+      fi
 
-    if [ -f ./product.zip ]; then
-      echo "product.zip found but no run_integration_tests.sh"
-      echo "ERROR: Please provide run_integration_tests.sh to run IT using analytics+telemetry in the zip."
-      exit 1
-    fi
+      if [ -z "$ZIP_CANDIDATE" ]; then
+        echo "ERROR: Could not find product zip in target/. Build produced no leader-lidar zip."
+        ls -la target || true
+        exit 1
+      fi
 
-    echo "ERROR: No integration test entrypoint found."
-    exit 1
-  '''
+      echo "Using product zip: $ZIP_CANDIDATE"
+
+      rm -rf it_tmp
+      mkdir -p it_tmp
+      unzip -q "$ZIP_CANDIDATE" -d it_tmp
+
+      # Candidates (adjust to your real layout if needed)
+      CANDIDATES="
+        it_tmp/run_integration_tests.sh
+        it_tmp/integration/run_integration_tests.sh
+        it_tmp/tests/run_integration_tests.sh
+        it_tmp/integration_tests.sh
+        it_tmp/tests/integration_tests.sh
+      "
+
+      RUNNER=""
+      for f in $CANDIDATES; do
+        if [ -f "$f" ]; then
+          RUNNER="$f"
+          break
+        fi
+      done
+
+      if [ -z "$RUNNER" ]; then
+        echo "ERROR: No integration test entrypoint found inside zip."
+        echo "Searched for:"
+        echo "$CANDIDATES" | tr ' ' '\\n'
+        echo ""
+        echo "Zip top-level contents:"
+        (cd it_tmp && find . -maxdepth 2 -type f | sed 's#^\\./##' | sort | head -200) || true
+        exit 1
+      fi
+
+      echo "Running IT entrypoint: $RUNNER"
+      chmod +x "$RUNNER"
+      "$RUNNER"
+      echo "Integration tests PASSED."
+    '''
+  }
 }

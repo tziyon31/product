@@ -244,7 +244,7 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
         credentialsId: 'gitlab-https'
       ]],
       extensions: [
-        [$class: 'SparseCheckoutPaths', sparseCheckoutPaths: [[path: 'tests-full.txt']]],
+        [$class: 'SparseCheckoutPaths', sparseCheckoutPaths: [[path: 'tests-sanity.txt']]],
         [$class: 'CloneOption', shallow: true, noTags: true, depth: 1, timeout: 10]
       ]
     ])

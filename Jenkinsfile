@@ -228,7 +228,40 @@ def validateProductComLidarVersions(String baseVersion, String mavenSettingsPath
 
 
 def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPath) {
-  // Checkout tests-full.txt from testing repo
+  // 1) Fetch full tests suite from testing repo into tests-full.txt
+  fetchTestsFullFromTestingRepo()
+
+  // 2) Split tests-full.txt into two shards
+  sh '''
+    set -euo pipefail
+
+    if [ ! -f "tests-full.txt" ]; then
+      echo "ERROR: tests-full.txt not found in workspace"
+      ls -la || true
+      exit 1
+    fi
+
+    echo "=== Splitting tests-full.txt into two shards ==="
+    split -n l/2 tests-full.txt tests-part-
+    mv tests-part-aa tests-part-1.txt
+    mv tests-part-ab tests-part-2.txt
+  '''
+
+  // 3) Validate and extract product jars (once, shared by both shards)
+  validateAndExtractProductJars(fullVersion, mavenSettingsPath)
+
+  // 4) Run simulator twice in parallel against the same extracted zip, with different test shards
+  parallel(
+    shard1: {
+      runProductShardFromZip(mavenSettingsPath, 'tests-part-1.txt', 'shard1')
+    },
+    shard2: {
+      runProductShardFromZip(mavenSettingsPath, 'tests-part-2.txt', 'shard2')
+    }
+  )
+}
+
+def fetchTestsFullFromTestingRepo() {
   dir('testing-suite') {
     deleteDir()
 
@@ -240,22 +273,25 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
         credentialsId: 'gitlab-https'
       ]],
       extensions: [
-        [$class: 'SparseCheckoutPaths', sparseCheckoutPaths: [[path: 'tests-sanity.txt']]],
+        [$class: 'SparseCheckoutPaths', sparseCheckoutPaths: [[path: 'tests-full.txt']]],
         [$class: 'CloneOption', shallow: true, noTags: true, depth: 1, timeout: 10]
       ]
     ])
 
     sh """
       set -euo pipefail
-      cp -f tests-sanity.txt ${WORKSPACE}/tests.txt
+      echo "=== Fetching tests-full.txt from testing repo into workspace ==="
+      cp -f tests-full.txt "${WORKSPACE}/tests-full.txt"
     """
   }
+}
 
+def validateAndExtractProductJars(String fullVersion, String mavenSettingsPath) {
   withEnv(["RELEASE_VER=${fullVersion}", "MVN_SETTINGS=${mavenSettingsPath}"]) {
     sh '''
       set -euo pipefail
 
-      echo "=== Product Integration Tests (from zip) ==="
+      echo "=== Locating product zip for RELEASE_VER=${RELEASE_VER} ==="
       ZIP_CANDIDATE="$(ls -1 target/*"${RELEASE_VER}"*leader-lidar*.zip 2>/dev/null | head -1 || true)"
       if [ -z "$ZIP_CANDIDATE" ]; then
         ZIP_CANDIDATE="$(ls -1 target/*leader-lidar*.zip 2>/dev/null | head -1 || true)"
@@ -269,12 +305,10 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
 
       echo "Using product zip: $ZIP_CANDIDATE"
 
-      # Extract JARs from zip
       rm -rf it_tmp
       mkdir -p it_tmp
       unzip -q "$ZIP_CANDIDATE" -d it_tmp
 
-      # Find JARs in the extracted zip
       TELEMETRY_JAR="$(ls -1 it_tmp/telemetry-*.jar | head -n 1)"
       ANALYTICS_JAR="$(ls -1 it_tmp/analytics-*.jar | head -n 1)"
 
@@ -285,12 +319,45 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
         exit 1
       fi
 
-      echo "Found JARs: $TELEMETRY_JAR, $ANALYTICS_JAR"
+      echo "Found JARs in zip:"
+      echo "  TELEMETRY_JAR=$TELEMETRY_JAR"
+      echo "  ANALYTICS_JAR=$ANALYTICS_JAR"
 
-      # Download simulator from Artifactory
+      echo "=== Validating JAR versions inside zip against RELEASE_VER=${RELEASE_VER} ==="
+
+      if echo "$TELEMETRY_JAR" | grep -qi "SNAPSHOT"; then
+        echo "ERROR: Telemetry jar inside zip is SNAPSHOT: $TELEMETRY_JAR"
+        exit 1
+      fi
+
+      if echo "$ANALYTICS_JAR" | grep -qi "SNAPSHOT"; then
+        echo "ERROR: Analytics jar inside zip is SNAPSHOT: $ANALYTICS_JAR"
+        exit 1
+      fi
+
+      if ! echo "$TELEMETRY_JAR" | grep -q "${RELEASE_VER}"; then
+        echo "ERROR: Telemetry jar version in zip does not match RELEASE_VER=${RELEASE_VER}: $TELEMETRY_JAR"
+        exit 1
+      fi
+
+      if ! echo "$ANALYTICS_JAR" | grep -q "${RELEASE_VER}"; then
+        echo "ERROR: Analytics jar version in zip does not match RELEASE_VER=${RELEASE_VER}: $ANALYTICS_JAR"
+        exit 1
+      fi
+
+      echo "Zip JAR version validation PASSED."
+    '''
+  }
+}
+
+def runSimulatorOnProductJars(String mavenSettingsPath) {
+  withEnv(["MVN_SETTINGS=${mavenSettingsPath}"]) {
+    sh '''
+      set -euo pipefail
+
       echo "=== Downloading simulator from Artifactory ==="
-      mvn -s "${MVN_SETTINGS}" -U dependency:copy -Dtransitive=false \\
-        -Dartifact=com.lidar:simulator:99-SNAPSHOT:jar \\
+      mvn -s "${MVN_SETTINGS}" -U dependency:copy -Dtransitive=false \
+        -Dartifact=com.lidar:simulator:99-SNAPSHOT:jar \
         -DoutputDirectory=it_tmp
 
       SIMULATOR_JAR="$(ls -1 it_tmp/simulator-*.jar | head -n 1)"
@@ -299,6 +366,9 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
         ls -la it_tmp || true
         exit 1
       fi
+
+      TELEMETRY_JAR="$(ls -1 it_tmp/telemetry-*.jar | head -n 1)"
+      ANALYTICS_JAR="$(ls -1 it_tmp/analytics-*.jar | head -n 1)"
 
       echo "Found simulator: $SIMULATOR_JAR"
 
@@ -310,5 +380,38 @@ def runProductIntegrationTestsFromZip(String fullVersion, String mavenSettingsPa
 
       echo "Integration tests PASSED."
     '''
+  }
+}
+
+// Run a single shard of product integration tests from the already-extracted zip
+def runProductShardFromZip(String mavenSettingsPath, String testsFile, String shardName) {
+  withEnv(["MVN_SETTINGS=${mavenSettingsPath}", "TESTS_FILE=${testsFile}", "SHARD_NAME=${shardName}"]) {
+    dir("it-${shardName}") {
+      sh '''
+        set -euo pipefail
+
+        echo "=== [${SHARD_NAME}] Preparing tests from ${TESTS_FILE} ==="
+        cp -f "../${TESTS_FILE}" tests.txt
+        test -f "tests.txt"
+
+        echo "=== [${SHARD_NAME}] Downloading simulator from Artifactory ==="
+        mvn -s "${MVN_SETTINGS}" -U dependency:copy -Dtransitive=false \
+          -Dartifact=com.lidar:simulator:99-SNAPSHOT:jar \
+          -DoutputDirectory=../it_tmp
+
+        SIMULATOR_JAR="$(ls -1 ../it_tmp/simulator-*.jar | head -n 1)"
+        TELEMETRY_JAR="$(ls -1 ../it_tmp/telemetry-*.jar | head -n 1)"
+        ANALYTICS_JAR="$(ls -1 ../it_tmp/analytics-*.jar | head -n 1)"
+
+        if [ -z "$SIMULATOR_JAR" ] || [ -z "$TELEMETRY_JAR" ] || [ -z "$ANALYTICS_JAR" ]; then
+          echo "ERROR: Missing simulator/telemetry/analytics JARs in it_tmp"
+          ls -la ../it_tmp || true
+          exit 1
+        fi
+
+        echo "=== [${SHARD_NAME}] Running simulator with product JARs ==="
+        java -cp "${SIMULATOR_JAR}:${TELEMETRY_JAR}:${ANALYTICS_JAR}" com.lidar.simulation.Simulator
+      '''
+    }
   }
 }
